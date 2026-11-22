@@ -64,28 +64,26 @@ python -m pytest
 - `UNSW_NB15_training-set.csv`
 - `UNSW_NB15_testing-set.csv`
 
-Якщо файли відсутні, завантажувач повідомить їхні очікувані шляхи та джерело.
-Каталог даних виключено з Git. Виконайте з кореня проєкту після встановлення залежностей:
+Каталог сирих даних виключено з Git. Після встановлення залежностей запустіть
+перевірку з кореня проєкту в PowerShell або іншій оболонці:
 
-```bash
-python - <<'PY'
-from inadm.data.unsw_nb15 import dataset_statistics, load_unsw_nb15
-from inadm.features.preprocessing import prepare_unsw_nb15
-
-train, test = load_unsw_nb15()
-for name, split in (("train", train), ("test", test)):
-    stats = dataset_statistics(split)
-    print(name, stats.summary)
-    print("Типи:", stats.dtypes.to_dict())
-    print("Пропуски за стовпцями:", stats.missing_by_column.to_dict())
-    print("Класи:", stats.labels.to_dict())
-    print("Категорії атак:", stats.attack_categories.to_dict())
-
-prepared = prepare_unsw_nb15(train, test, validation_size=0.2)
-print("Розміри:", prepared.train.features.shape,
-      prepared.validation.features.shape, prepared.test.features.shape)
-PY
+```text
+python -m inadm.data.validate_dataset
 ```
+
+У Windows можна використати Python із віртуального середовища без активації:
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e '.[dev]'
+.\.venv\Scripts\python.exe -m inadm.data.validate_dataset
+.\.venv\Scripts\python.exe -m pytest
+```
+
+Якщо CSV відсутні або перевірка не пройдена, команда виводить причину й
+повертає код 1. Звіт містить статистику обох CSV та розміри й приблизний обсяг
+пам'яті CSR-матриць. Оцінка враховує масиви значень, індексів та вказівників
+рядків без проміжних таблиць і пікового використання пам'яті.
 
 - Обов'язкові стовпці — `label`, `attack_cat`, `proto`, `service` і `state`.
   `label` має містити 0 або 1 без пропусків. Мітки зберігаються як окремі
@@ -109,12 +107,13 @@ PY
   якщо він наявний. Рядки з різними ID і однаковими ознаками можуть залишитися
   неврахованими цією метрикою. Дублікати зберігаються. Повторення можуть
   змінити вагу окремих потоків, а збіги ознак між вибірками можуть завищити
-  результати оцінювання. Перед навчанням варто окремо проаналізувати збіги за
-  ознаками та їхній розподіл між вибірками.
+  результати оцінювання. Команда показує кількість унікальних кортежів ознак,
+  наявних в обох CSV до перетворення. `id`, `label` і `attack_cat`
+  виключено з порівняння, а пропуски в однакових стовпцях збігаються.
 
 Тести підготовки даних працюють із синтетичними таблицями й тимчасовими CSV
 та не потребують завантаження датасету:
 
 ```bash
-python -m pytest tests/test_unsw_nb15.py
+python -m pytest tests/test_unsw_nb15.py tests/test_validate_dataset.py
 ```
