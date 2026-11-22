@@ -117,3 +117,48 @@ py -3.12 -m venv .venv
 ```bash
 python -m pytest tests/test_unsw_nb15.py tests/test_validate_dataset.py
 ```
+
+## Експеримент Isolation Forest
+
+Після встановлення залежностей і розміщення офіційних CSV у `data/raw/`
+виконайте з кореня проєкту:
+
+```text
+python -m inadm.models.train_isolation_forest
+```
+
+У PowerShell без активації середовища:
+
+```powershell
+.\.venv\Scripts\python.exe -m inadm.models.train_isolation_forest
+```
+
+У PyCharm виберіть інтерпретатор Python 3.12 із `.venv`, задайте тип запуску
+**Module name**, модуль `inadm.models.train_isolation_forest` та корінь
+репозиторію як робочий каталог.
+
+Команда працює на CPU. Параметри `--n-estimators`, `--max-samples`,
+`--contamination` і `--random-state` налаштовують Isolation Forest.
+Переглянути всі опції можна через `--help`. За замовчуванням використовуються
+100 дерев, `auto` для `max_samples` і `contamination`, та seed 42.
+`contamination` задає внутрішній зсув scikit-learn. Класифікація INADM
+використовує `-score_samples()` і окремий поріг.
+
+Офіційний train стратифіковано ділиться на навчальну та валідаційну частини
+(80/20, seed 42). Перетворення ознак підганяється на навчальній частині, а
+ліс навчається на її нормальних записах (`label=0`). Поріг максимізує
+F1 для аномалій (`label=1`) на валідації. За однакового F1 вибирається вищий
+поріг. Офіційний test оцінюється один раз за зафіксованим порогом у межах
+кожного запуску. Параметри моделі задаються до запуску.
+
+- `models/isolation_forest.joblib` містить модель, навчений
+  `ColumnTransformer`, поріг і конфігурацію. Завантажуйте через Joblib
+  лише артефакти з довірених джерел.
+- `reports/isolation_forest/` містить метрики в JSON, короткий підсумок
+  та інтерактивні HTML-графіки ROC, Precision-Recall і матриці помилок
+  для офіційного test. PR-AUC звітується як Average Precision,
+  а рядки матриці помилок відповідають істинним класам.
+
+Повторний запуск оновлює файли в тих самих каталогах. Для окремого
+експерименту задайте `--models-dir` і `--reports-dir`. Стандартні шляхи
+артефактів і CSV виключено з Git.
