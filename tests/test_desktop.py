@@ -1,0 +1,243 @@
+import csv
+import os
+import time
+from threading import Event
+
+import numpy as np
+import pandas as pd
+import pytest
+from sklearn.compose import ColumnTransformer
+from sklearn.ensemble import IsolationForest, RandomForestClassifier
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtCore import QSettings, Qt
+from PySide6.QtWidgets import QApplication, QFileDialog
+
+from inadm.data.unsw_nb15 import TEST_FILENAME, TRAIN_FILENAME
+from inadm.desktop.window import MainWindow
+from inadm.desktop.worker import AnalysisWorker
+from inadm.inference import AnalysisCancelled, analyze, export_results, load_predictor
+from inadm.inference.models import MODEL_NAMES, Predictor
+from inadm.models.autoencoder import TrainingConfig
+from inadm.models.train_autoencoder import run_experiment as train_autoencoder
+from inadm.models.train_isolation_forest import ExperimentConfig as IsolationConfig
+from inadm.models.train_isolation_forest import run_experiment as train_isolation
+from inadm.models.train_random_forest import ExperimentConfig as RandomConfig
+from inadm.models.train_random_forest import run_experiment as train_random
+from inadm.sources import CsvSource
+from inadm.storage.history import HistoryStore
+
+
+@pytest.fixture(scope="module")
+def artifacts(tmp_path_factory):
+    root = tmp_path_factory.mktemp("desktop-models")
+    labels = np.arange(40) % 2
+    traffic = pd.DataFrame({
+        "id": np.arange(40),
+        "proto": np.where(labels, "udp", "tcp"),
+        "service": "http",
+        "state": "FIN",
+        "bytes": np.arange(40) + 100 * labels,
+        "label": labels,
+        "attack_cat": np.where(labels, "Generic", "Normal"),
+    })
+    traffic.to_csv(root / TRAIN_FILENAME, index=False)
+    traffic.iloc[:12].to_csv(root / TEST_FILENAME, index=False)
+    models = root / "models"
+    reports = root / "reports"
+    train_isolation(root, models, reports / "isolation_forest", IsolationConfig(n_estimators=5))
+    train_random(root, models, reports / "random_forest", RandomConfig(n_estimators=5))
+    train_autoencoder(
+        root, models, reports / "autoencoder",
+        TrainingConfig(hidden_dims=(5,), latent_dim=2, epochs=1, batch_size=4),
+    )
+    return models, reports, traffic.iloc[:12].copy()
+
+
+@pytest.mark.parametrize("model_key", MODEL_NAMES)
+def test_inference_uses_saved_artifacts_without_refitting(artifacts, monkeypatch, model_key):
+    models, _, frame = artifacts
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Inference attempted to fit an estimator")
+
+    for cls in (ColumnTransformer, IsolationForest, RandomForestClassifier):
+        monkeypatch.setattr(cls, "fit", unexpected)
+    monkeypatch.setattr(ColumnTransformer, "fit_transform", unexpected)
+    predictor = load_predictor(models, model_key)
+    ordinary = predictor.predict(frame)
+    without_metadata = frame.drop(columns=["id", "label", "attack_cat"])
+    changed = predictor.predict(without_metadata[without_metadata.columns[::-1]], batch_size=3)
+    assert len(ordinary.scores) == len(frame)
+    np.testing.assert_allclose(changed.scores, ordinary.scores, rtol=1e-6)
+    np.testing.assert_array_equal(ordinary.labels, ordinary.scores >= predictor.threshold)
+    np.testing.assert_array_equal(changed.labels, ordinary.labels)
+    with pytest.raises(ValueError, match="Missing:.*bytes"):
+        predictor.predict(frame.drop(columns="bytes"))
+    with pytest.raises(ValueError, match="Extra:.*unknown"):
+        predictor.predict(frame.assign(unknown=0))
+    with pytest.raises(ValueError):
+        predictor.predict(frame.assign(bytes="invalid"))
+
+
+def test_missing_corrupt_and_incompatible_files(tmp_path):
+    with pytest.raises(FileNotFoundError, match="random_forest.joblib"):
+        load_predictor(tmp_path, "random_forest")
+    (tmp_path / "random_forest.joblib").write_bytes(b"invalid")
+    with pytest.raises(ValueError, match="Cannot load Random Forest"):
+        load_predictor(tmp_path, "random_forest")
+    source = tmp_path / "bad.csv"
+    source.write_text("bytes,bytes\n1,2\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="column names must be unique"):
+        list(CsvSource(source).batches(2))
+    source.write_text("bytes,proto\n1,tcp,extra\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="more fields"):
+        list(CsvSource(source).batches(2))
+
+
+def test_streaming_export_and_sqlite_metadata(artifacts, tmp_path):
+    models, _, frame = artifacts
+    source = tmp_path / "traffic.csv"
+    pd.concat([frame] * 100).to_csv(source, index=False)
+    result_path = tmp_path / "result.csv"
+    progress = []
+    result = analyze(
+        CsvSource(source), load_predictor(models, "random_forest"), result_path,
+        batch_size=256, cancelled=lambda: False, progress=progress.append,
+    )
+    assert progress == [256, 512, 768, 1024, 1200]
+    assert result.total == 1200
+    assert len(result.preview) == 1000
+    export = tmp_path / "export.csv"
+    export_results(result_path, export)
+    assert export.read_bytes() == result_path.read_bytes()
+    with export.open(newline="", encoding="utf-8") as file:
+        rows = list(csv.DictReader(file))
+    assert rows[-1]["row"] == "1200"
+    assert sum(int(row["prediction"]) for row in rows) == result.anomalies
+
+    database = tmp_path / "history.sqlite3"
+    store = HistoryStore(database)
+    entry = store.record(source.name, "random_forest", result.total, result.anomalies, result.path)
+    transient = store.record(source.name, "autoencoder", 12, 1, None)
+    assert HistoryStore(database).entries() == [transient, entry]
+    assert entry.result_path == str(result_path)
+    assert transient.result_path is None
+
+
+def test_cancelled_analysis_preserves_existing_destination(artifacts, tmp_path):
+    models, _, frame = artifacts
+    source = tmp_path / "traffic.csv"
+    frame.to_csv(source, index=False)
+    destination = tmp_path / "result.csv"
+    destination.write_text("existing", encoding="utf-8")
+    progress = []
+    with pytest.raises(AnalysisCancelled):
+        analyze(
+            CsvSource(source), load_predictor(models, "isolation_forest"), destination,
+            batch_size=4, cancelled=lambda: bool(progress), progress=progress.append,
+        )
+    assert progress == [4]
+    assert destination.read_text(encoding="utf-8") == "existing"
+    assert set(tmp_path.iterdir()) == {source, destination}
+
+
+@pytest.fixture
+def app():
+    return QApplication.instance() or QApplication([])
+
+
+def wait_until(app, condition):
+    deadline = time.monotonic() + 10
+    while not condition() and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.01)
+    app.processEvents()
+    assert condition()
+
+
+def test_window_runs_worker_sorts_exports_and_reopens_history(app, artifacts, tmp_path, monkeypatch):
+    models, reports, frame = artifacts
+    settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
+    window = MainWindow(tmp_path / "state", settings)
+    window.show()
+    try:
+        assert window.pages.count() == 5
+        assert "No analyses" in window.dashboard.text()
+        window.models_dir.setText(str(models))
+        window.reports_dir.setText(str(reports))
+        window.batch_size.setValue(3)
+        window.save_settings()
+        window.navigation.setCurrentRow(2)
+        assert "Test metrics:" in window.inventory.toPlainText()
+        window.navigation.setCurrentRow(1)
+        source = tmp_path / "traffic.csv"
+        frame.to_csv(source, index=False)
+        window.input_path.setText(str(source))
+        window.start_analysis()
+        first_worker = window.worker
+        assert first_worker is not None and not window.run_button.isEnabled()
+        window.start_analysis()
+        assert window.worker is first_worker
+        wait_until(app, lambda: window.worker is None)
+        assert window.results.rowCount() == 12
+        assert "12 rows" in window.status.text()
+        window.results.sortItems(0, Qt.SortOrder.DescendingOrder)
+        assert window.results.item(0, 0).data(Qt.ItemDataRole.DisplayRole) == 12
+
+        export = tmp_path / "export.csv"
+        monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args: (str(export), ""))
+        window.export()
+        assert export.read_bytes() == window.result_path.read_bytes()
+        window.navigation.setCurrentRow(3)
+        assert window.history_table.rowCount() == 1
+        window.open_history(0)
+        assert window.navigation.currentRow() == 1
+        assert window.export_button.isEnabled()
+        window.navigation.setCurrentRow(2)
+        assert "Artifacts loaded successfully" in window.inventory.toPlainText()
+    finally:
+        if window.worker is not None:
+            window.cancel_analysis()
+            wait_until(app, lambda: window.worker is None)
+        window.close()
+
+
+def test_worker_threads_emit_error_and_honor_interruption(app, artifacts, tmp_path, monkeypatch):
+    models, _, frame = artifacts
+    source = tmp_path / "traffic.csv"
+    frame.to_csv(source, index=False)
+    store = HistoryStore(tmp_path / "history.sqlite3")
+    destination = tmp_path / "predictions.csv"
+
+    failed = []
+    missing = AnalysisWorker(source, tmp_path, "isolation_forest", destination, 3, store, True)
+    missing.failed.connect(failed.append)
+    missing.start()
+    wait_until(app, lambda: not missing.isRunning())
+    assert failed and "Model artifact missing" in failed[0]
+
+    entered = Event()
+    resume = Event()
+    predict = Predictor.predict
+
+    def gated(self, *args, **kwargs):
+        entered.set()
+        assert resume.wait(10)
+        return predict(self, *args, **kwargs)
+
+    monkeypatch.setattr(Predictor, "predict", gated)
+    cancelled = []
+    worker = AnalysisWorker(source, models, "isolation_forest", destination, 3, store, True)
+    worker.cancelled.connect(lambda: cancelled.append(True))
+    worker.start()
+    try:
+        wait_until(app, entered.is_set)
+        worker.requestInterruption()
+    finally:
+        resume.set()
+        wait_until(app, lambda: not worker.isRunning())
+    assert cancelled == [True]
+    assert not destination.exists()
+    assert store.entries() == []
