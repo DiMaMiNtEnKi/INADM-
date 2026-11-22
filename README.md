@@ -13,6 +13,7 @@
 ```bash
 python3.12 -m venv .venv
 source .venv/bin/activate
+python -m pip install 'torch>=2.6' --index-url https://download.pytorch.org/whl/cpu
 python -m pip install -e '.[dev]'
 ```
 
@@ -210,3 +211,46 @@ Forest. Для False Positive Rate менше значення краще. Ко�
 У разі інших шляхів використайте `--isolation-metrics` і
 `--random-metrics`. Якщо звіт відсутній, команда завершується з
 повідомленням без запуску навчання.
+
+## Експеримент Autoencoder (PyTorch, CPU)
+
+Встановіть CPU-версію PyTorch перед встановленням проєкту у віртуальне
+середовище. Команди PowerShell із кореня репозиторію:
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install 'torch>=2.6' --index-url https://download.pytorch.org/whl/cpu
+.\.venv\Scripts\python.exe -m pip install -e '.[dev]'
+.\.venv\Scripts\python.exe -m pytest
+.\.venv\Scripts\python.exe -m inadm.models.train_autoencoder
+```
+
+В активованому середовищі команда запуску має вигляд
+`python -m inadm.models.train_autoencoder`. У PyCharm виберіть Python 3.12
+із `.venv`, створіть конфігурацію **Python** з типом **Module name**,
+задайте `inadm.models.train_autoencoder` і робочий каталог у корені
+репозиторію. Помістіть офіційні train/test CSV у `data/raw/`.
+Наприклад, у полі **Parameters** можна задати
+`--hidden-dims 64 32 --latent-dim 8 --epochs 30 --batch-size 256`.
+Опція `--help` показує параметри швидкості навчання, patience та seed.
+
+Як і для інших моделей, офіційний train стратифіковано ділиться 80/20 із
+seed 42. Preprocessing підганяється на навчальній частині. Autoencoder
+навчається на її нормальних записах, а рання зупинка відстежує MSE
+реконструкції нормальних записів валідації. Після відновлення найкращих ваг
+поріг вибирається за F1 класу аномалій на всій валідаційній частині.
+Офіційний test оцінюється після фіксації порога. Лише поточний пакет
+перетворюється з CSR на щільний тензор float32.
+
+Каталог `models/` містить `autoencoder.pt` (state_dict),
+`autoencoder_preprocessor.joblib` і `autoencoder_config.json` із розмірами
+мережі, назвами ознак і порогом. Звіти в `reports/autoencoder/` містять
+метрики, підсумок, історію втрат і графіки оцінювання. Усі ці артефакти
+виключено з Git.
+
+Команда `python -m inadm.evaluation.compare_models` додає Autoencoder
+до таблиці `reports/model_comparison.csv`, якщо його стандартний звіт
+наявний. Параметр `--autoencoder-metrics PATH` вимагає цей звіт за
+вказаним шляхом. Опція `--two-models` зберігає формат таблиці для двох
+лісів. Для порівняння трьох моделей використовуйте звіти, отримані на
+однакових офіційних CSV.

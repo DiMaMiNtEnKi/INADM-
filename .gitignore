@@ -19,3 +19,4 @@ dist/
 /reports/isolation_forest/
 /reports/random_forest/
 /reports/model_comparison.csv
+/reports/autoencoder/
