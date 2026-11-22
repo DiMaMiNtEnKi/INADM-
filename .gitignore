@@ -15,3 +15,5 @@ dist/
 !/data/processed/.gitkeep
 /models/*
 !/models/.gitkeep
+
+/reports/isolation_forest/
