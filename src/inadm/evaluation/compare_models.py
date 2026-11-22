@@ -66,31 +66,32 @@ def compare_reports(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--isolation-metrics", type=Path,
-                        default=Path("reports/isolation_forest/metrics.json"))
-    parser.add_argument("--random-metrics", type=Path,
-                        default=Path("reports/random_forest/metrics.json"))
+    parser.add_argument("--isolation-metrics", type=Path)
+    parser.add_argument("--random-metrics", type=Path)
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--autoencoder-metrics", type=Path)
     group.add_argument("--two-models", action="store_true")
     parser.add_argument("--output", type=Path, default=Path("reports/model_comparison.csv"))
     parser.add_argument("--verify-isolation-reference", action="store_true")
     args = parser.parse_args(argv)
+    use_default_reports = args.isolation_metrics is None and args.random_metrics is None
+    isolation_path = args.isolation_metrics or Path("reports/isolation_forest/metrics.json")
+    random_path = args.random_metrics or Path("reports/random_forest/metrics.json")
     try:
         autoencoder_path = args.autoencoder_metrics
         default_autoencoder = Path("reports/autoencoder/metrics.json")
-        if autoencoder_path is None and not args.two_models:
+        if use_default_reports and autoencoder_path is None and not args.two_models:
             if default_autoencoder.exists():
                 autoencoder_path = default_autoencoder
             else:
                 print(f"Autoencoder report absent ({default_autoencoder}); comparing two models.")
-        inputs = [args.isolation_metrics, args.random_metrics]
+        inputs = [isolation_path, random_path]
         if autoencoder_path is not None:
             inputs.append(autoencoder_path)
         if args.output.resolve() in {path.resolve() for path in inputs}:
             raise ValueError("CSV output must be separate from the input reports.")
         table = compare_reports(
-            args.isolation_metrics, args.random_metrics,
+            isolation_path, random_path,
             autoencoder_path=autoencoder_path,
             verify_isolation_reference=args.verify_isolation_reference,
         )

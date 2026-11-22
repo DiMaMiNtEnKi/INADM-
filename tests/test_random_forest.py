@@ -137,7 +137,11 @@ def test_module_writes_requested_artifacts(tmp_path, splits):
     assert "Random Forest" in (reports / "roc.html").read_text(encoding="utf-8")
 
 
-def test_comparison_reads_saved_metrics_and_preserves_reports(tmp_path, capsys):
+@pytest.mark.parametrize("unrelated_autoencoder", [False, True])
+def test_comparison_reads_saved_metrics_and_preserves_reports(
+    tmp_path, capsys, monkeypatch, unrelated_autoencoder,
+):
+    monkeypatch.chdir(tmp_path)
     config = {"validation_size": 0.2, "split_random_state": 42, "scale_numeric": True}
     labels = np.array([0, 0, 1, 1])
     paths = [tmp_path / name for name in ("isolation.json", "random.json")]
@@ -147,7 +151,15 @@ def test_comparison_reads_saved_metrics_and_preserves_reports(tmp_path, capsys):
             "rows": {"test": len(labels)}, "config": config, "threshold": 0.5,
             "test": evaluate_predictions(labels, classify_scores(scores, 0.5), scores),
         }), encoding="utf-8")
-    originals = [path.read_bytes() for path in paths]
+    input_paths = paths.copy()
+    if unrelated_autoencoder:
+        unrelated = tmp_path / "reports" / "autoencoder" / "metrics.json"
+        unrelated.parent.mkdir(parents=True)
+        data = json.loads(paths[0].read_text(encoding="utf-8"))
+        data["rows"]["test"] = 82_332
+        unrelated.write_text(json.dumps(data), encoding="utf-8")
+        input_paths.append(unrelated)
+    originals = [path.read_bytes() for path in input_paths]
     output = tmp_path / "comparison.csv"
     args = ["--isolation-metrics", str(paths[0]), "--random-metrics", str(paths[1]),
             "--output", str(output)]
@@ -155,14 +167,16 @@ def test_comparison_reads_saved_metrics_and_preserves_reports(tmp_path, capsys):
     assert compare_main(args) == 0
     assert "random_minus_isolation" in capsys.readouterr().out
     report = pd.read_csv(output).set_index("metric")
+    assert "autoencoder" not in report.columns
     assert report.loc["f1", "random_minus_isolation"] == 0.5
     assert report.loc["false_positive_rate", "random_minus_isolation"] == -0.5
-    assert [path.read_bytes() for path in paths] == originals
+    assert [path.read_bytes() for path in input_paths] == originals
     with pytest.raises(ValueError, match="differs from the reference"):
         compare_reports(*paths, verify_isolation_reference=True)
 
 
-def test_comparison_without_saved_report_does_not_create_csv(tmp_path, capsys):
+def test_comparison_without_saved_report_does_not_create_csv(tmp_path, capsys, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     output = tmp_path / "comparison.csv"
     assert compare_main([
         "--isolation-metrics", str(tmp_path / "missing.json"), "--output", str(output)

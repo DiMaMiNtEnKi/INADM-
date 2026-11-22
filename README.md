@@ -249,11 +249,12 @@ seed 42. Preprocessing підганяється на навчальній час
 виключено з Git.
 
 Команда `python -m inadm.evaluation.compare_models` додає Autoencoder
-до таблиці `reports/model_comparison.csv`, якщо його стандартний звіт
-наявний. Параметр `--autoencoder-metrics PATH` вимагає цей звіт за
-вказаним шляхом. Опція `--two-models` зберігає формат таблиці для двох
-лісів. Для порівняння трьох моделей використовуйте звіти, отримані на
-однакових офіційних CSV.
+до таблиці `reports/model_comparison.csv`, якщо стандартний звіт наявний
+і шляхи до звітів Isolation Forest та Random Forest не вказано явно.
+Якщо вказано `--isolation-metrics` або `--random-metrics`, додайте
+`--autoencoder-metrics PATH`, щоб включити Autoencoder. Опція `--two-models`
+зберігає формат таблиці для двох лісів. Для порівняння трьох моделей
+використовуйте звіти, отримані на однакових офіційних CSV.
 
 ## Десктопний застосунок (PySide6)
 
