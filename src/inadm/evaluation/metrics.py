@@ -38,12 +38,13 @@ def evaluate_predictions(
 
 
 def evaluation_figures(
-    labels: np.ndarray, scores: np.ndarray, matrix: list[list[int]]
+    labels: np.ndarray, scores: np.ndarray, matrix: list[list[int]],
+    *, model_name: str = "Isolation Forest",
 ) -> dict[str, go.Figure]:
     """Build ROC, precision-recall, and confusion matrix figures."""
     fpr, tpr, _ = roc_curve(labels, scores, pos_label=1)
     precision, recall, _ = precision_recall_curve(labels, scores, pos_label=1)
-    roc = go.Figure(go.Scatter(x=fpr, y=tpr, mode="lines", name="Isolation Forest"))
+    roc = go.Figure(go.Scatter(x=fpr, y=tpr, mode="lines", name=model_name))
     roc.add_scatter(x=[0, 1], y=[0, 1], mode="lines", name="Random baseline")
     roc.update_layout(title="ROC curve", xaxis_title="False positive rate",
                       yaxis_title="True positive rate")
