@@ -4,7 +4,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QSettings, QStandardPaths
+from PySide6.QtCore import QCoreApplication, QEvent, QSettings, QStandardPaths
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from inadm.desktop.window import MainWindow
@@ -21,7 +21,10 @@ def main() -> int:
         QMessageBox.critical(None, "Unable to start INADM", str(error))
         return 1
     window.show()
-    return app.exec()
+    status = app.exec()
+    window.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    return status
 
 
 if __name__ == "__main__":
