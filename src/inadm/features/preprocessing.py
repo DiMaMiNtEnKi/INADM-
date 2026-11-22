@@ -73,6 +73,14 @@ def _prepare_frame(data: pd.DataFrame, numeric_columns: list[str]) -> pd.DataFra
     return frame
 
 
+def transform_features(preprocessor: ColumnTransformer, features: pd.DataFrame) -> csr_matrix:
+    """Normalize raw features and apply the fitted UNSW-NB15 preprocessor."""
+    numeric_columns = [
+        column for column in preprocessor.feature_names_in_ if column not in CATEGORICAL_FEATURES
+    ]
+    return csr_matrix(preprocessor.transform(_prepare_frame(features, numeric_columns)))
+
+
 def prepare_unsw_nb15(
     train: pd.DataFrame,
     test: pd.DataFrame,
@@ -132,8 +140,7 @@ def prepare_unsw_nb15(
     feature_count = len(preprocessor.get_feature_names_out())
 
     def transform(features: pd.DataFrame, labels: pd.Series) -> PreparedSplit:
-        matrix = preprocessor.transform(_prepare_frame(features, numeric_columns))
-        prepared = PreparedSplit(csr_matrix(matrix), labels.copy())
+        prepared = PreparedSplit(transform_features(preprocessor, features), labels.copy())
         validate_prepared_split(prepared, labels, feature_count)
         return prepared
 

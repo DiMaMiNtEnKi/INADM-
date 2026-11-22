@@ -167,6 +167,11 @@ def test_three_model_comparison_and_incompatible_reports(tmp_path, monkeypatch):
     table = pd.read_csv(output).set_index("metric")
     assert table.loc["f1", "autoencoder"] == pytest.approx(2 / 3)
     assert table.loc["f1", "autoencoder_minus_random"] == pytest.approx(-1 / 3)
+    assert compare_main([
+        "--isolation-metrics", str(paths[0]), "--random-metrics", str(paths[1]),
+        "--autoencoder-metrics", str(paths[2]),
+    ]) == 0
+    assert "autoencoder" in pd.read_csv(output)
     assert compare_main(["--two-models"]) == 0
     assert "autoencoder" not in pd.read_csv(output)
 

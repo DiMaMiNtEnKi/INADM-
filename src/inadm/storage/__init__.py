@@ -1,0 +1,1 @@
+"""INADM storage components."""
