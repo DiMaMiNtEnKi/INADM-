@@ -11,7 +11,7 @@ from sklearn.ensemble import IsolationForest, RandomForestClassifier
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QSettings, Qt
+from PySide6.QtCore import QCoreApplication, QEvent, QSettings, Qt
 from PySide6.QtWidgets import QApplication, QFileDialog
 
 from inadm.data.unsw_nb15 import TEST_FILENAME, TRAIN_FILENAME
@@ -157,6 +157,12 @@ def wait_until(app, condition):
     assert condition()
 
 
+def close_window(window):
+    window.close()
+    window.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
 def test_window_runs_worker_sorts_exports_and_reopens_history(app, artifacts, tmp_path, monkeypatch):
     models, reports, frame = artifacts
     settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
@@ -182,26 +188,56 @@ def test_window_runs_worker_sorts_exports_and_reopens_history(app, artifacts, tm
         assert window.worker is first_worker
         wait_until(app, lambda: window.worker is None)
         assert window.results.rowCount() == 12
+        assert set(window.result_index.stats.by_model) == set(MODEL_NAMES)
         assert "12 rows" in window.status.text()
-        window.results.sortItems(0, Qt.SortOrder.DescendingOrder)
+        window._sort_results(0)
         assert window.results.item(0, 0).data(Qt.ItemDataRole.DisplayRole) == 12
 
         export = tmp_path / "export.csv"
         monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args: (str(export), ""))
         window.export()
+        wait_until(app, lambda: window.worker is None)
         assert export.read_bytes() == window.result_path.read_bytes()
         window.navigation.setCurrentRow(3)
         assert window.history_table.rowCount() == 1
         window.open_history(0)
+        wait_until(app, lambda: window.worker is None)
         assert window.navigation.currentRow() == 1
         assert window.export_button.isEnabled()
         window.navigation.setCurrentRow(2)
         assert "Artifacts loaded successfully" in window.inventory.toPlainText()
+
+        window.default_checks["isolation_forest"].setChecked(False)
+        window.default_strategy.setCurrentIndex(window.default_strategy.findData("or"))
+        window.save_settings()
+        close_window(window)
+        window = MainWindow(tmp_path / "state", settings)
+        window.show()
+        assert not window.model_checks["isolation_forest"].isChecked()
+        assert window.model_checks["random_forest"].isChecked()
+        assert window.strategy.currentData() == "or"
+        assert window.batch_size.value() == 3
+        window.open_history(0)
+        wait_until(app, lambda: window.worker is None)
+        assert window.result_entry.strategy == "majority"
+        window.row_search.setText("2")
+        assert window.results.rowCount() == 1
+        window.export_filter.setCurrentIndex(window.export_filter.findData("anomaly"))
+        window.include_features.setChecked(True)
+        window.export()
+        wait_until(app, lambda: window.worker is None)
+        with export.open(encoding="utf-8", newline="") as file:
+            predictions = list(csv.DictReader(file))
+        assert predictions
+        assert all(row["ensemble_prediction"] == "1" for row in predictions)
+        for row in predictions:
+            assert int(row["metadata__id"]) == int(row["row"]) - 1
+            assert row["feature__proto"] == frame.iloc[int(row["row"]) - 1]["proto"]
     finally:
         if window.worker is not None:
             window.cancel_analysis()
             wait_until(app, lambda: window.worker is None)
-        window.close()
+        close_window(window)
 
 
 def test_worker_threads_emit_error_and_honor_interruption(app, artifacts, tmp_path, monkeypatch):
