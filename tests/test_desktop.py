@@ -164,6 +164,7 @@ def close_window(window):
 
 
 def test_window_runs_worker_sorts_exports_and_reopens_history(app, artifacts, tmp_path, monkeypatch):
+    monkeypatch.setattr("inadm.desktop.window.PAGE_SIZE", 5)
     models, reports, frame = artifacts
     settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
     window = MainWindow(tmp_path / "state", settings)
@@ -187,11 +188,40 @@ def test_window_runs_worker_sorts_exports_and_reopens_history(app, artifacts, tm
         window.start_analysis()
         assert window.worker is first_worker
         wait_until(app, lambda: window.worker is None)
-        assert window.results.rowCount() == 12
-        assert set(window.result_index.stats.by_model) == set(MODEL_NAMES)
-        assert "12 rows" in window.status.text()
+        assert "12 rows" in window.status.text(), window.status.text()
+        assert window.run_button.isEnabled() and not window.cancel_button.isEnabled()
+        index = window.result_index
+        assert index.path.is_file()
+        assert index.stats.total == 12
+        assert set(index.stats.by_model) == set(MODEL_NAMES)
+        assert window.results.rowCount() == 5
+        assert window.page_label.text() == "Page 1 / 3"
+
+        def visible_record_numbers():
+            return [
+                window.results.item(row, 0).data(Qt.ItemDataRole.DisplayRole)
+                for row in range(window.results.rowCount())
+            ]
+
+        all_rows = visible_record_numbers()
+        for _ in range(2):
+            window.next_page.click()
+            all_rows.extend(visible_record_numbers())
+        assert all_rows == list(range(1, 13))
+        assert not window.next_page.isEnabled()
+
         window._sort_results(0)
-        assert window.results.item(0, 0).data(Qt.ItemDataRole.DisplayRole) == 12
+        assert visible_record_numbers() == [12, 11, 10, 9, 8]
+        with window.result_path.open(encoding="utf-8", newline="") as handle:
+            saved_rows = list(csv.DictReader(handle))
+        anomaly_rows = [
+            int(row["row"]) for row in reversed(saved_rows) if row["ensemble_prediction"] == "1"
+        ]
+        assert len(anomaly_rows) == index.stats.anomalies
+        assert 0 < len(anomaly_rows) < 12
+        window.decision_filter.setCurrentIndex(window.decision_filter.findData(1))
+        assert visible_record_numbers() == anomaly_rows[:5]
+        window.decision_filter.setCurrentIndex(0)
 
         export = tmp_path / "export.csv"
         monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args: (str(export), ""))
@@ -220,6 +250,8 @@ def test_window_runs_worker_sorts_exports_and_reopens_history(app, artifacts, tm
         window.open_history(0)
         wait_until(app, lambda: window.worker is None)
         assert window.result_entry.strategy == "majority"
+        assert window.result_index.stats.total == 12
+        assert visible_record_numbers() == [1, 2, 3, 4, 5]
         window.row_search.setText("2")
         assert window.results.rowCount() == 1
         window.export_filter.setCurrentIndex(window.export_filter.findData("anomaly"))

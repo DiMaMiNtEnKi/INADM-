@@ -1,5 +1,6 @@
 import csv
 import itertools
+import os
 import sqlite3
 from pathlib import Path
 
@@ -238,3 +239,28 @@ def test_disk_index_filters_search_and_sorts_across_pages(tmp_path):
     assert not index.page(0, 1, row=8, decision=0)[2]
     with read_results(result.path) as (_, _, rows):
         assert len(list(rows)) == 8
+
+
+def test_export_distinguishes_csv_modified_during_read(tmp_path):
+    original = tmp_path / "traffic.csv"
+    original.write_bytes(b"id,proto\n0,tcp\n1,udp\n")
+    source = CsvSource(original)
+    result, _ = analyze(source, ("isolation_forest",), tmp_path / "result.csv")
+    output = tmp_path / "export.csv"
+    output.write_bytes(b"previous")
+    before = original.stat()
+
+    def modify_after_first_row(rows):
+        if rows == 1:
+            with original.open("r+b") as stream:
+                stream.seek(-4, os.SEEK_END)
+                stream.write(b"dns")
+            os.utime(original, ns=(before.st_atime_ns, before.st_mtime_ns + 2_000_000_000))
+
+    with pytest.raises(ValueError, match="changed while it was being read"):
+        export_filtered(
+            result.path, output, include_features=True, receipt=source.receipt,
+            batch_size=1, progress=modify_after_first_row,
+        )
+    assert output.read_bytes() == b"previous"
+    assert original.stat().st_size == before.st_size
