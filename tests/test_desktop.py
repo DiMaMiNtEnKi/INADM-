@@ -167,6 +167,7 @@ def test_window_runs_worker_sorts_exports_and_reopens_history(app, artifacts, tm
     monkeypatch.setattr("inadm.desktop.window.PAGE_SIZE", 5)
     models, reports, frame = artifacts
     settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
+    settings.setValue("language", "en")
     window = MainWindow(tmp_path / "state", settings)
     window.show()
     try:
@@ -224,7 +225,7 @@ def test_window_runs_worker_sorts_exports_and_reopens_history(app, artifacts, tm
         window.decision_filter.setCurrentIndex(0)
 
         export = tmp_path / "export.csv"
-        monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args: (str(export), ""))
+        monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args, **kwargs: (str(export), ""))
         window.export()
         wait_until(app, lambda: window.worker is None)
         assert export.read_bytes() == window.result_path.read_bytes()
@@ -287,13 +288,46 @@ def test_window_runs_worker_sorts_exports_and_reopens_history(app, artifacts, tm
         assert window.dis_results.rowCount() == 5
         assert window.dis_page_label.text() == "Page 1 / 2"
         analytics = tmp_path / "metrics.csv"
-        monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args: (str(analytics), ""))
+        monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args, **kwargs: (str(analytics), ""))
         window.dis_export_kind.setCurrentIndex(window.dis_export_kind.findData("metrics"))
         window.dis_export.click()
         wait_until(app, lambda: window.worker is None)
         with analytics.open(encoding="utf-8", newline="") as file:
             model_metrics = list(csv.DictReader(file))
         assert {row["model"] for row in model_metrics} == {*MODEL_NAMES, "ensemble"}
+
+        predictions_before = window.result_path.read_bytes()
+        analytics_before = analytics.read_bytes()
+        history_before = window.history.entries()
+        open_index = window.result_index
+        window.export_filter.setCurrentIndex(window.export_filter.findData("anomaly"))
+        window.navigation.setCurrentRow(4)
+        window.interface_language.setCurrentIndex(window.interface_language.findData("uk"))
+        assert window.result_index is open_index and window.worker is None
+        assert window.result_entry.strategy == "majority"
+        assert window.strategy.currentData() == "or"
+        assert window.dis_category.currentData() == "Generic"
+        assert window.dis_export_kind.currentData() == "metrics"
+        assert window.export_filter.currentData() == "anomaly"
+        assert window.model_checks["random_forest"].isChecked()
+        assert window.dis_page_label.text() == "Сторінка 1 / 2"
+        assert window.results.horizontalHeaderItem(0).text() == "Рядок CSV"
+        assert window.dis_results.horizontalHeaderItem(0).text() == "Рядок CSV"
+        assert "Шкали різних моделей" in window.results.horizontalHeaderItem(1).toolTip()
+        assert window.history_table.item(0, 4).text() == "Більшість"
+        assert window.dis_chart.title == "Голоси за аномалію"
+        assert window.dis_metrics.rowCount() == 4
+        assert window.result_path.read_bytes() == predictions_before
+        assert window.history.entries() == history_before
+
+        window.navigation.setCurrentRow(5)
+        window.dis_export.click()
+        wait_until(app, lambda: window.worker is None)
+        assert analytics.read_bytes() == analytics_before
+        assert window.dis_status.text().startswith("Експортовано рядків: 4")
+        window.interface_language.setCurrentIndex(window.interface_language.findData("en"))
+        assert window.dis_status.text().startswith("Exported 4 rows")
+        assert window.result_index is open_index
     finally:
         if window.worker is not None:
             window.cancel_analysis()
