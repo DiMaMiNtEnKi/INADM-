@@ -3,6 +3,7 @@
 import json
 import math
 import sqlite3
+import sys
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,7 +14,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QFileDialog, QFormLayout,
     QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QMainWindow,
     QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSpinBox,
-    QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QStackedWidget, QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from inadm.desktop.charts import Chart
@@ -21,6 +22,10 @@ from inadm.desktop.worker import AnalysisWorker, TaskWorker
 from inadm.inference.ensemble import STRATEGIES
 from inadm.inference.export import EXPORT_FILTERS, export_count, export_filtered
 from inadm.inference.models import MODEL_FILES, MODEL_NAMES
+from inadm.storage.disagreement import (
+    CATEGORY_COLUMNS, EXPORTS, METRIC_COLUMNS, agreement_rows, annotate_source, category_rows,
+    evaluation_rows, export_analytics,
+)
 from inadm.storage.history import HistoryEntry, HistoryStore
 from inadm.storage.result_index import ResultIndex
 
@@ -69,11 +74,14 @@ def _populate(table: QTableWidget, rows: list[tuple], *, sortable: bool = True) 
         for column, value in enumerate(values):
             item = QTableWidgetItem()
             item.setData(Qt.ItemDataRole.DisplayRole, value)
+            if isinstance(value, str):
+                item.setToolTip(value)
             table.setItem(row, column, item)
     table.setSortingEnabled(sortable)
 
 
 PAGE_SIZE = 200
+DISAGREEMENT_PAGE = 5
 METRIC_LABELS = {
     "f1": "F1", "precision": "Precision", "recall": "Recall",
     "roc_auc": "ROC-AUC", "false_positive_rate": "False positive rate",
@@ -123,6 +131,16 @@ class MainWindow(QMainWindow):
         self.result_index: ResultIndex | None = None
         self.result_entry: HistoryEntry | None = None
         self.latest: HistoryEntry | None = None
+        self.resource_root = data_dir
+        location = Path(__file__).resolve()
+        if not getattr(sys, "frozen", False) and len(location.parents) > 3:
+            repo = location.parents[3]
+            if (repo / "pyproject.toml").is_file() and location == repo / "src/inadm/desktop/window.py":
+                self.resource_root = repo
+        self.dis_attempted = False
+        self.dis_has_categories = False
+        self.dis_has_metrics = False
+        self.dis_page = 0
         self.closing = False
         self.loaded: dict[tuple[Path, str], dict] = {}
         self.history_entries: list[HistoryEntry] = []
@@ -139,14 +157,15 @@ class MainWindow(QMainWindow):
         layout.setSpacing(0)
         sidebar = QFrame()
         sidebar.setObjectName("sidebar")
-        sidebar.setFixedWidth(170)
+        sidebar.setFixedWidth(228)
         sidebar_layout = QVBoxLayout(sidebar)
         sidebar_layout.setContentsMargins(14, 24, 14, 14)
         brand = QLabel("INADM")
         brand.setObjectName("title")
         sidebar_layout.addWidget(brand)
         self.navigation = QListWidget()
-        self.navigation.addItems(["Dashboard", "CSV Analysis", "Models", "History", "Settings"])
+        self.navigation.addItems(["Dashboard", "CSV Analysis", "Models", "History", "Settings",
+                                  "Model Disagreement Analysis"])
         sidebar_layout.addWidget(self.navigation)
         layout.addWidget(sidebar)
         self.pages = QStackedWidget()
@@ -158,6 +177,7 @@ class MainWindow(QMainWindow):
         self._build_models()
         self._build_history()
         self._build_settings()
+        self._build_disagreement()
         self.navigation.currentRowChanged.connect(self._navigate)
         self.refresh_history()
         self._sync_actions()
@@ -179,7 +199,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(_plain("Intelligent Network Anomaly Detection Module"))
         row = QHBoxLayout()
         self.cards = []
-        for name in ("Total connections", "Normal", "Anomalies"):
+        for name in ("Total connections", "Normal", "Anomalies", "Agreement"):
             frame = QFrame()
             frame.setStyleSheet("QFrame { background: #1c2331; border-radius: 8px; }")
             card = QVBoxLayout(frame)
@@ -194,10 +214,12 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.dashboard)
         self.active_selection = _plain()
         layout.addWidget(self.active_selection)
-        self.distribution = Chart("Last analysis predictions")
+        self.distribution = Chart("Selected analysis predictions")
         self.trend = Chart("Anomalies by completed analysis")
+        self.dashboard_votes = Chart("Votes for anomaly")
         charts = QHBoxLayout()
         charts.addWidget(self.distribution, 1)
+        charts.addWidget(self.dashboard_votes, 1)
         charts.addWidget(self.trend, 1)
         layout.addLayout(charts, 1)
         layout.addWidget(QLabel("Recent analyses"))
@@ -268,6 +290,7 @@ class MainWindow(QMainWindow):
         self.row_search.textChanged.connect(self._reset_page)
         layout.addLayout(filters)
         self.results = _table(())
+        self.results.cellDoubleClicked.connect(self._show_connection)
         header = self.results.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         header.setDefaultSectionSize(116)
@@ -281,6 +304,8 @@ class MainWindow(QMainWindow):
         for widget in (self.previous, self.page_label, self.next_page):
             page_row.addWidget(widget)
         page_row.addStretch()
+        page_row.addWidget(_button("Connection details", self._show_connection))
+        page_row.addWidget(_button("Analyze disagreement", lambda: self.navigation.setCurrentRow(DISAGREEMENT_PAGE)))
         layout.addLayout(page_row)
         self.previous.setEnabled(False)
         self.next_page.setEnabled(False)
@@ -321,6 +346,7 @@ class MainWindow(QMainWindow):
         self.report_metrics = {}
         self.model_comparison = Chart("Test F1 by model")
         layout.addWidget(self.model_comparison, 1)
+        layout.addWidget(_plain("Saved experiment reports. Evaluation for the open CSV is on Model Disagreement Analysis."))
         self.inventory = QPlainTextEdit()
         self.inventory.setReadOnly(True)
         layout.addWidget(self.inventory, 1)
@@ -334,13 +360,22 @@ class MainWindow(QMainWindow):
         self.history_table.cellDoubleClicked.connect(self.open_history)
         layout.addWidget(self.history_table, 1)
         self.open_button = _button("Open saved result", self.open_history)
-        layout.addWidget(self.open_button)
+        buttons = QHBoxLayout()
+        buttons.addWidget(self.open_button)
+        self.open_disagreement = _button("Open disagreement analysis", lambda: self.open_history(disagreement=True))
+        buttons.addWidget(self.open_disagreement)
+        layout.addLayout(buttons)
+        header = self.history_table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        for column, width in enumerate((55, 175, 225, 260, 100, 85, 100, 110)):
+            self.history_table.setColumnWidth(column, width)
 
     def _build_settings(self) -> None:
         layout = self._page("Settings")
         form = QFormLayout()
         self.models_dir = QLineEdit(self.settings.value("models_dir", "models", type=str))
         self.reports_dir = QLineEdit(self.settings.value("reports_dir", "reports", type=str))
+        self.traffic_dir = QLineEdit(self.settings.value("data_dir", "data/raw", type=str))
         self.batch_size = QSpinBox()
         self.batch_size.setRange(1, 100_000)
         self.batch_size.setValue(self.settings.value("batch_size", 2048, type=int))
@@ -355,6 +390,7 @@ class MainWindow(QMainWindow):
         self.keep_history.toggled.connect(self.retain.setEnabled)
         form.addRow("Trusted model directory", self.models_dir)
         form.addRow("Reports directory", self.reports_dir)
+        form.addRow("Traffic CSV directory", self.traffic_dir)
         form.addRow("Default models", model_row)
         form.addRow("Default voting", self.default_strategy)
         form.addRow("CSV rows per batch", self.batch_size)
@@ -369,6 +405,8 @@ class MainWindow(QMainWindow):
         self.pages.setCurrentIndex(index)
         if index == 2:
             self.refresh_models()
+        elif index == DISAGREEMENT_PAGE:
+            self._load_disagreement()
 
     def select_all(self) -> None:
         for box in self.model_checks.values():
@@ -382,6 +420,7 @@ class MainWindow(QMainWindow):
         for key, value in {
             "models_dir": self.models_dir.text().strip() or "models",
             "reports_dir": self.reports_dir.text().strip() or "reports",
+            "data_dir": self.traffic_dir.text().strip() or "data/raw",
             "batch_size": self.batch_size.value(),
             "retain": self.retain.isChecked(),
             "keep_history": self.keep_history.isChecked(),
@@ -393,7 +432,8 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Settings saved for future launches.", 4000)
 
     def _configured_path(self, key: str, fallback: str) -> Path:
-        return Path(self.settings.value(key, fallback, type=str)).expanduser().resolve()
+        value = Path(self.settings.value(key, fallback, type=str)).expanduser()
+        return (self.resource_root / value).resolve()
 
     @staticmethod
     def _model_labels(entry: HistoryEntry) -> str:
@@ -405,11 +445,14 @@ class MainWindow(QMainWindow):
             normal = last.total - last.anomalies
             for card, value in zip(self.cards, (last.total, normal, last.anomalies)):
                 card.setText(f"{value:,}")
+            self.cards[3].setText(f"{(last.total - last.disagreement) / max(1, last.total):.1%}")
             self.dashboard.setText(
                 f"{last.filename} · {self._model_labels(last)} · "
                 f"{STRATEGIES[last.strategy]} · {last.anomalies / max(1, last.total):.1%} anomalous"
             )
             self.distribution.bars([("Normal", normal), ("Anomaly", last.anomalies)])
+            votes = last.metadata.stats.vote_counts if last.metadata else [normal, last.anomalies]
+            self.dashboard_votes.bars([(str(i), count) for i, count in enumerate(votes)])
         else:
             self.dashboard.setText("No analyses recorded.")
         self.trend.trend([(entry.id, entry.anomalies) for entry in reversed(self.history_entries[:20])])
@@ -477,7 +520,9 @@ class MainWindow(QMainWindow):
         self._update_dashboard()
 
     def choose_csv(self) -> None:
-        selected, _ = QFileDialog.getOpenFileName(self, "Select traffic CSV", "", "CSV (*.csv)")
+        selected, _ = QFileDialog.getOpenFileName(
+            self, "Select traffic CSV", str(self._configured_path("data_dir", "data/raw")), "CSV (*.csv)"
+        )
         if selected:
             self.input_path.setText(selected)
 
@@ -515,6 +560,8 @@ class MainWindow(QMainWindow):
         idle = self.worker is None
         self.run_button.setEnabled(idle and bool(_selected(self.model_checks)))
         self.open_button.setEnabled(idle)
+        self.open_disagreement.setEnabled(idle)
+        self._sync_disagreement_actions()
         self.export_button.setEnabled(idle and self.result_path is not None)
         self.strategy.setEnabled(idle)
         for box in self.model_checks.values():
@@ -530,7 +577,8 @@ class MainWindow(QMainWindow):
         self.cancel_button.setEnabled(True)
         self.progress.setRange(0, 0)
         self.progress.show()
-        self.status.setText(message)
+        self._message(message)
+        self.dis_cancel.setEnabled(True)
         self._sync_actions()
         worker.start()
 
@@ -544,13 +592,14 @@ class MainWindow(QMainWindow):
     @Slot(int)
     def _operation_progress(self, rows: int) -> None:
         if self.cancel_button.isEnabled():
-            self.status.setText(f"Processed {rows:,} rows…")
+            self._message(f"Processed {rows:,} rows…")
 
     def cancel_analysis(self) -> None:
         if self.worker is not None:
             self.worker.requestInterruption()
             self.cancel_button.setEnabled(False)
-            self.status.setText("Cancelling…")
+            self.dis_cancel.setEnabled(False)
+            self._message("Cancelling…")
 
     @Slot(object, object)
     def _analysis_done(self, result, entry: HistoryEntry) -> None:
@@ -560,11 +609,11 @@ class MainWindow(QMainWindow):
 
     @Slot(str)
     def _operation_failed(self, error: str) -> None:
-        self.status.setText(f"Operation failed: {error}")
+        self._message(f"Operation failed: {error}")
 
     @Slot()
     def _operation_cancelled(self) -> None:
-        self.status.setText("Operation cancelled.")
+        self._message("Operation cancelled.")
 
     @Slot()
     def _operation_finished(self) -> None:
@@ -573,9 +622,12 @@ class MainWindow(QMainWindow):
         worker.deleteLater()
         self.progress.hide()
         self.cancel_button.setEnabled(False)
+        self.dis_cancel.setEnabled(False)
         self._sync_actions()
         if self.closing:
             QTimer.singleShot(0, self.close)
+        elif self.navigation.currentRow() == DISAGREEMENT_PAGE:
+            self._load_disagreement()
 
     def _show_result(self, path: Path, index: ResultIndex, entry: HistoryEntry) -> None:
         if self.result_index:
@@ -583,6 +635,7 @@ class MainWindow(QMainWindow):
         if self.result_path and self.result_path.is_relative_to(Path(self.session.name)):
             self.result_path.unlink(missing_ok=True)
         self.result_path, self.result_index, self.result_entry = path, index, entry
+        self._reset_disagreement()
         self.sort_column = self.page_number = 0
         self.descending = False
         self.decision_filter.setCurrentIndex(0)
@@ -600,6 +653,14 @@ class MainWindow(QMainWindow):
             titles[f"{key}_prediction"] = f"{short} prediction"
         self.results.setColumnCount(len(index.columns))
         self.results.setHorizontalHeaderLabels([titles[column] for column in index.columns])
+        for i, column in enumerate(index.columns):
+            self.results.setColumnWidth(i, 94 if column == "row" else 124)
+            if column.endswith("_score"):
+                self.results.horizontalHeaderItem(i).setToolTip(
+                    "Model-specific anomaly score. Scales differ across models."
+                )
+            elif column.endswith("_prediction"):
+                self.results.horizontalHeaderItem(i).setToolTip("0 = normal, 1 = anomaly.")
         self.results.horizontalHeader().setSortIndicator(0, Qt.SortOrder.AscendingOrder)
         self.results.horizontalHeader().setSortIndicatorShown(True)
         self.status.setText(f"{entry.filename} · {index.stats.total:,} rows · {STRATEGIES[entry.strategy]}")
@@ -659,7 +720,8 @@ class MainWindow(QMainWindow):
             count = export_count(self.result_index.stats, self.export_filter.currentData())
             self.export_preview.setText(f"{count:,} rows")
 
-    def open_history(self, row: int | None = None, _column: int | None = None) -> None:
+    def open_history(self, row: int | None = None, _column: int | None = None, *,
+                     disagreement: bool = False) -> None:
         if self.worker is not None:
             return
         if row is None or isinstance(row, bool):
@@ -673,17 +735,23 @@ class MainWindow(QMainWindow):
             return
         path = Path(entry.result_path)
         index_path = self._index_path()
-        self.navigation.setCurrentRow(1)
+        if not disagreement:
+            self.navigation.setCurrentRow(1)
 
         def action(cancelled, progress):
             index = ResultIndex.build(index_path, path, entry.model, cancelled=cancelled, progress=progress)
             return (path, index), entry
 
         self._start_worker(TaskWorker(action, self), self._history_opened, "Opening saved predictions…")
+        if disagreement:
+            self.navigation.setCurrentRow(DISAGREEMENT_PAGE)
+            self.dis_status.setText("Opening saved predictions…")
 
     @Slot(object, object)
     def _history_opened(self, result, entry: HistoryEntry) -> None:
+        self.latest = entry
         self._show_result(*result, entry)
+        self._update_dashboard()
 
     def export(self) -> None:
         if self.result_path is None or self.worker is not None:
@@ -718,3 +786,306 @@ class MainWindow(QMainWindow):
             return
         self.session.cleanup()
         super().closeEvent(event)
+
+    def _message(self, text: str) -> None:
+        if self.navigation.currentRow() == DISAGREEMENT_PAGE:
+            self.dis_status.setText(text)
+        else:
+            self.status.setText(text)
+
+    def _show_connection(self, row=None, _column=None) -> None:
+        if row is None or isinstance(row, bool):
+            row = self.results.currentRow()
+        if row < 0:
+            return
+        details = "\n".join(
+            f"{self.results.horizontalHeaderItem(i).text()}: {self.results.item(row, i).text()}"
+            for i in range(self.results.columnCount())
+        )
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("Connection details")
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setText(details)
+        dialog.exec()
+
+    def _build_disagreement(self) -> None:
+        layout = self._page("Model Disagreement Analysis")
+        self.dis_status = _plain("Open a completed analysis or select a result from History.")
+        layout.addWidget(self.dis_status)
+        toolbar = QHBoxLayout()
+        self.dis_evaluate = QCheckBox("Evaluate using source label (0/1)")
+        self.dis_source = _button("Read verified source", self._read_disagreement_source)
+        self.dis_cancel = _button("Cancel", self.cancel_analysis)
+        self.dis_cancel.setEnabled(False)
+        for widget in (self.dis_evaluate, self.dis_source, self.dis_cancel):
+            toolbar.addWidget(widget)
+        toolbar.addStretch()
+        layout.addLayout(toolbar)
+
+        tabs = QTabWidget()
+        layout.addWidget(tabs, 1)
+        overview = QWidget()
+        overview_layout = QVBoxLayout(overview)
+        self.dis_chart = Chart("Votes for anomaly")
+        charts = QHBoxLayout()
+        charts.addWidget(self.dis_chart, 1)
+        self.dis_pairs = Chart("Pairwise disagreements")
+        charts.addWidget(self.dis_pairs, 1)
+        overview_layout.addLayout(charts)
+        self.dis_summary = _table(("Group", "Metric", "Count", "Share (%)"))
+        overview_layout.addWidget(self.dis_summary, 1)
+        tabs.addTab(overview, "Agreement")
+
+        cases = QWidget()
+        cases_layout = QVBoxLayout(cases)
+        filters = QHBoxLayout()
+        self.dis_category = _choices({None: "All categories"})
+        self.dis_votes = _choices({None: "Any vote count"})
+        self.dis_outlier = _choices({None: "Any dissenting model"})
+        for widget in (self.dis_category, self.dis_votes, self.dis_outlier):
+            filters.addWidget(widget)
+            widget.currentIndexChanged.connect(self._reset_dis_page)
+        self.dis_only = QCheckBox("Disputed only")
+        self.dis_only.setChecked(True)
+        self.dis_only.toggled.connect(self._reset_dis_page)
+        filters.addWidget(self.dis_only)
+        cases_layout.addLayout(filters)
+        self.dis_results = _table(())
+        self.dis_results.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        cases_layout.addWidget(self.dis_results, 1)
+        pagination = QHBoxLayout()
+        self.dis_previous = _button("Previous", lambda: self._move_dis_page(-1))
+        self.dis_next = _button("Next", lambda: self._move_dis_page(1))
+        self.dis_page_label = QLabel("No results")
+        self.dis_previous.setEnabled(False)
+        self.dis_next.setEnabled(False)
+        for widget in (self.dis_previous, self.dis_page_label, self.dis_next):
+            pagination.addWidget(widget)
+        cases_layout.addLayout(pagination)
+        tabs.addTab(cases, "Disputed connections")
+
+        self.dis_metrics = _table(tuple(name.upper() for name in METRIC_COLUMNS))
+        self.dis_metrics.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        verified = QWidget()
+        metrics_layout = QVBoxLayout(verified)
+        metrics_layout.addWidget(self.dis_metrics, 1)
+        matrix_row = QHBoxLayout()
+        matrix_row.addWidget(QLabel("Confusion matrix model"))
+        self.dis_matrix_key = _choices({})
+        self.dis_matrix_key.currentIndexChanged.connect(self._update_matrix)
+        matrix_row.addWidget(self.dis_matrix_key)
+        matrix_row.addStretch()
+        metrics_layout.addLayout(matrix_row)
+        self.dis_matrix = _table(("Predicted normal", "Predicted anomaly"))
+        self.dis_matrix.verticalHeader().show()
+        self.dis_matrix.setMaximumHeight(104)
+        metrics_layout.addWidget(self.dis_matrix)
+        tabs.addTab(verified, "CSV ground truth")
+        self.dis_categories = _table(("Category", "Records", "Disputed", "Disputed (%)",
+                                      "Model", "Errors", "Errors (%)"))
+        self.dis_categories.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        tabs.addTab(self.dis_categories, "Attack categories")
+
+        footer = QHBoxLayout()
+        self.dis_export_kind = _choices(EXPORTS)
+        self.dis_export_kind.currentIndexChanged.connect(self._sync_disagreement_actions)
+        self.dis_export = _button("Export analytics CSV", self._export_disagreement)
+        footer.addWidget(self.dis_export_kind)
+        footer.addWidget(self.dis_export)
+        footer.addStretch()
+        layout.addLayout(footer)
+
+    def _sync_disagreement_actions(self) -> None:
+        idle = self.worker is None
+        receipt = self.result_entry and self.result_entry.metadata and self.result_entry.metadata.source
+        self.dis_source.setEnabled(idle and bool(receipt))
+        self.dis_evaluate.setEnabled(idle and bool(receipt))
+        kind = self.dis_export_kind.currentData()
+        available = (kind != "metrics" or self.dis_has_metrics) and (
+            kind != "categories" or self.dis_has_categories
+        )
+        self.dis_export.setEnabled(idle and self.result_index is not None and available)
+
+    @staticmethod
+    def _fill_filter(widget: QComboBox, name: str, values) -> None:
+        widget.blockSignals(True)
+        widget.clear()
+        widget.addItem(name, None)
+        for key, label in values:
+            widget.addItem(label, key)
+        widget.blockSignals(False)
+
+    def _reset_disagreement(self) -> None:
+        self.dis_attempted = self.dis_has_categories = self.dis_has_metrics = False
+        self.dis_page = 0
+        self.dis_only.blockSignals(True)
+        self.dis_only.setChecked(True)
+        self.dis_only.blockSignals(False)
+        for table in (self.dis_summary, self.dis_results, self.dis_metrics, self.dis_categories, self.dis_matrix):
+            table.setRowCount(0)
+        self._fill_filter(self.dis_category, "All categories", ())
+        stats = self.result_index.stats
+        self._fill_filter(self.dis_votes, "Any vote count",
+                          [(i, str(i)) for i in range(len(stats.vote_counts))])
+        outliers = stats.by_model if len(stats.by_model) == 3 else ()
+        self._fill_filter(self.dis_outlier, "Any dissenting model",
+                          [(model, MODEL_NAMES[model]) for model in outliers])
+        self.dis_results.setColumnCount(len(self.result_index.columns))
+        self.dis_results.setHorizontalHeaderLabels(
+            [column.replace("_", " ") for column in self.result_index.columns]
+        )
+        self.dis_results.setColumnWidth(0, 85)
+        self.dis_chart.bars([])
+        self.dis_pairs.bars([])
+        self.dis_matrix_key.clear()
+        self.dis_status.setText(f"Open result: {self.result_entry.filename}")
+        self._sync_disagreement_actions()
+
+    def _load_disagreement(self) -> None:
+        index = self.result_index
+        if index is None or self.worker is not None or self.dis_attempted:
+            return
+        self.dis_attempted = True
+
+        def action(cancelled, progress):
+            return agreement_rows(index, cancelled=cancelled), None
+
+        self._start_worker(TaskWorker(action, self), self._disagreement_ready, "Computing agreement…")
+
+    @Slot(object, object)
+    def _disagreement_ready(self, rows, _metadata) -> None:
+        stats = self.result_index.stats
+        _populate(self.dis_summary, [(group, key, count, round(rate * 100, 2))
+                                     for group, key, count, rate in rows])
+        self.dis_chart.bars([(str(i), count) for i, count in enumerate(stats.vote_counts)])
+        self.dis_pairs.bars([
+            ("/".join(SHORT_NAMES[model] for model in name.split(" / ")), count)
+            for group, name, count, _ in rows if group == "pair"
+        ])
+        self.dis_status.setText(
+            f"{self.result_entry.filename} · {stats.total:,} connections · "
+            f"{stats.unanimous:,} unanimous · {stats.disagreement:,} disputed"
+        )
+        self._load_dis_page()
+
+    def _reset_dis_page(self) -> None:
+        self.dis_page = 0
+        self._load_dis_page()
+
+    def _move_dis_page(self, offset: int) -> None:
+        self.dis_page += offset
+        self._load_dis_page()
+
+    def _dis_filters(self) -> dict:
+        return {"category": self.dis_category.currentData(), "votes": self.dis_votes.currentData(),
+                "outlier": self.dis_outlier.currentData()}
+
+    def _load_dis_page(self) -> None:
+        if self.result_index is None:
+            return
+        self.dis_page, count, rows = self.result_index.page(
+            self.dis_page, PAGE_SIZE, disagreement=1 if self.dis_only.isChecked() else None,
+            **self._dis_filters()
+        )
+        _populate(self.dis_results, rows, sortable=False)
+        self.dis_page_label.setText(f"Page {self.dis_page + 1:,} / {count:,}")
+        self.dis_previous.setEnabled(self.dis_page > 0)
+        self.dis_next.setEnabled(self.dis_page + 1 < count)
+
+    def _read_disagreement_source(self) -> None:
+        if self.worker is not None or not (self.result_entry and self.result_entry.metadata):
+            return
+        receipt = self.result_entry.metadata.source
+        if receipt is None:
+            return
+        index, evaluate = self.result_index, self.dis_evaluate.isChecked()
+        self.dis_has_metrics = self.dis_has_categories = False
+        self.dis_metrics.setRowCount(0)
+        self.dis_matrix_key.clear()
+        self.dis_categories.setRowCount(0)
+        self._fill_filter(self.dis_category, "All categories", ())
+        self._reset_dis_page()
+
+        def action(cancelled, progress):
+            try:
+                state, categories = annotate_source(index, receipt, cancelled=cancelled, progress=progress)
+            except FileNotFoundError as error:
+                raise ValueError("Original CSV is unavailable. Agreement is still available.") from error
+            enabled = evaluate and state == "valid"
+            metrics = evaluation_rows(index, cancelled=cancelled) if enabled else []
+            breakdown = category_rows(index, evaluate=enabled, cancelled=cancelled) if categories else []
+            return (state, categories, metrics, breakdown), evaluate
+
+        self._start_worker(TaskWorker(action, self), self._disagreement_source_ready, "Verifying source CSV…")
+
+    @Slot(object, object)
+    def _disagreement_source_ready(self, result, evaluate) -> None:
+        state, self.dis_has_categories, metrics, breakdown = result
+        self.dis_has_metrics = bool(metrics)
+        self.dis_matrix_key.blockSignals(True)
+        for model, tn, fp, fn, tp, *_ in metrics:
+            self.dis_matrix_key.addItem(MODEL_NAMES.get(model, "Ensemble"), (tn, fp, fn, tp))
+        self.dis_matrix_key.blockSignals(False)
+        self._update_matrix()
+        _populate(self.dis_metrics, [(*row[:5], *(round(value, 5) for value in row[5:]))
+                                     for row in metrics])
+        _populate(self.dis_categories, [
+            (cat or "(empty)", total, disputed, round(rate * 100, 2), model,
+             errors, round(error_rate * 100, 2) if error_rate is not None else None)
+            for cat, total, disputed, rate, model, errors, error_rate in breakdown
+        ])
+        categories = dict.fromkeys(row[0] for row in breakdown)
+        self._fill_filter(self.dis_category, "All categories",
+                          [(key, key or "(empty)") for key in categories])
+        if state == "missing":
+            message = "No source label column. Agreement and available categories can still be explored."
+        elif state == "invalid":
+            message = "Source labels must all be 0 or 1. Ground-truth metrics are unavailable."
+        elif evaluate:
+            message = "Evaluated against verified source labels. Confusion matrix cells are TN, FP, FN, TP."
+        else:
+            message = "Verified source has valid labels. Enable evaluation and read it again to see metrics."
+        self.dis_status.setText(message)
+
+    def _update_matrix(self) -> None:
+        values = self.dis_matrix_key.currentData()
+        if values is None:
+            self.dis_matrix.setRowCount(0)
+            return
+        tn, fp, fn, tp = values
+        _populate(self.dis_matrix, [(tn, fp), (fn, tp)], sortable=False)
+        self.dis_matrix.setVerticalHeaderLabels(("Actual normal", "Actual anomaly"))
+
+    def _export_disagreement(self) -> None:
+        if self.worker is not None or self.result_index is None:
+            return
+        kind = self.dis_export_kind.currentData()
+        chosen, _ = QFileDialog.getSaveFileName(
+            self, "Export analytics", f"{kind}.csv", "CSV (*.csv)"
+        )
+        if not chosen:
+            return
+        index, evaluate, filters = self.result_index, self.dis_has_metrics, self._dis_filters()
+        protected = [self.result_path]
+        if self.result_entry.metadata and self.result_entry.metadata.source:
+            protected.append(Path(self.result_entry.metadata.source.path))
+        for entry in self.history_entries:
+            if entry.result_path:
+                protected.append(Path(entry.result_path))
+            if entry.metadata and entry.metadata.source:
+                protected.append(Path(entry.metadata.source.path))
+        models_dir = self._configured_path("models_dir", "models")
+        protected.extend(models_dir / name for names in MODEL_FILES.values() for name in names)
+
+        def action(cancelled, progress):
+            count = export_analytics(
+                index, Path(chosen), kind, protected=tuple(protected), evaluate=evaluate,
+                cancelled=cancelled, progress=progress, **filters,
+            )
+            return count, chosen
+
+        self._start_worker(TaskWorker(action, self), self._disagreement_exported, "Exporting analytics…")
+
+    @Slot(object, object)
+    def _disagreement_exported(self, count, path) -> None:
+        self.dis_status.setText(f"Exported {count:,} rows to {path}.")

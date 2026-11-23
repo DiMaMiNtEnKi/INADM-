@@ -51,6 +51,7 @@ class ResultIndex:
                     if cancelled():
                         raise AnalysisCancelled
                     db.execute("CREATE INDEX votes ON predictions(votes_for_anomaly)")
+                    db.execute("CREATE INDEX disagreement ON predictions(disagreement)")
                     db.execute("CREATE INDEX classification ON predictions(ensemble_prediction)")
                     for name in columns:
                         if name.endswith("_score"):
@@ -62,30 +63,51 @@ class ResultIndex:
             path.unlink(missing_ok=True)
             raise
 
+    def query_filters(self, *, decision=None, votes=None, row=None, disagreement=None,
+                      category=None, outlier=None):
+        tests = [
+            (f"p.{column} = ?", value) for column, value in
+            (("ensemble_prediction", decision), ("votes_for_anomaly", votes), ("row", row),
+             ("disagreement", disagreement))
+            if value is not None
+        ]
+        join = ""
+        if category is not None:
+            join = " JOIN source_annotations a USING(row)"
+            tests.append(("a.category = ?", category))
+        conditions = [test for test, _ in tests]
+        if outlier is not None:
+            models = self.stats.by_model
+            if outlier not in models or len(models) != 3:
+                raise ValueError("A lone dissenting model requires three selected models.")
+            first, second = (key for key in models if key != outlier)
+            conditions.append(f"p.{first}_prediction = p.{second}_prediction")
+            conditions.append(f"p.{outlier}_prediction != p.{first}_prediction")
+        where = " WHERE " + " AND ".join(conditions) if conditions else ""
+        return join, where, tuple(value for _, value in tests)
+
     def page(
         self, number: int, size: int, *, decision: int | None = None,
         votes: int | None = None, row: int | None = None, sort: int = 0,
-        descending: bool = False,
+        descending: bool = False, disagreement: int | None = None,
+        category: str | None = None, outlier: str | None = None,
     ) -> tuple[int, int, list[tuple]]:
         if not 0 <= sort < len(self.columns) or size <= 0:
             raise ValueError("Invalid result page or sort column.")
-        filters = [
-            (column, value) for column, value in
-            (("ensemble_prediction", decision), ("votes_for_anomaly", votes), ("row", row))
-            if value is not None
-        ]
-        where = " WHERE " + " AND ".join(f"{column} = ?" for column, _ in filters) if filters else ""
-        values = tuple(value for _, value in filters)
+        join, where, values = self.query_filters(
+            decision=decision, votes=votes, row=row, disagreement=disagreement,
+            category=category, outlier=outlier,
+        )
         direction = "DESC" if descending else "ASC"
-        order = f"{self.columns[sort]} {direction}"
+        order = f"p.{self.columns[sort]} {direction}"
         if sort:
-            order += f", row {direction}"
+            order += f", p.row {direction}"
         with closing(sqlite3.connect(self.path)) as db:
-            count = db.execute(f"SELECT count(*) FROM predictions{where}", values).fetchone()[0]
+            count = db.execute(f"SELECT count(*) FROM predictions p{join}{where}", values).fetchone()[0]
             pages = max(1, ceil(count / size))
             number = max(0, min(pages - 1, number))
             data = db.execute(
-                f"SELECT * FROM predictions{where} ORDER BY {order} LIMIT ? OFFSET ?",
+                f"SELECT p.* FROM predictions p{join}{where} ORDER BY {order} LIMIT ? OFFSET ?",
                 (*values, size, number * size),
             ).fetchall()
         return number, pages, data
