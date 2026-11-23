@@ -6,6 +6,7 @@ from time import monotonic
 
 from PySide6.QtCore import QThread, Signal
 
+from inadm.desktop.diagnostics import record_error
 from inadm.inference.analysis import AnalysisCancelled, analyze_ensemble
 from inadm.inference.models import load_predictor
 from inadm.sources.csv_source import CsvSource
@@ -42,6 +43,7 @@ class TaskWorker(QThread):
             if self.isInterruptionRequested():
                 self.cancelled.emit()
             else:
+                record_error(type(self).__name__, error)
                 self.failed.emit(str(error))
         else:
             self.completed.emit(result, metadata)

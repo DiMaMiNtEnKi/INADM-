@@ -409,15 +409,66 @@ INADM підтримує українську та англійську. Для 
 вміст користувацького CSV зберігаються в оригінальному вигляді.
 Стандартні діалоги Qt використовують `qtbase_uk.qm` із PySide6.
 
-У майбутній збірці PyInstaller `onedir` додайте до `datas` у spec
-`collect_data_files("inadm.desktop", includes=["locales/*.json"])`.
-Також перевірте, що збірка включає `qtbase_uk.qm` у
-`PySide6/Qt/translations` або в інший каталог перекладів, який повертає
-`QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)` у збірці.
-У звичайному Python-інсталяторі JSON додається через package data, а
-застосунок читає його незалежно від робочого каталогу.
+У збірці PyInstaller `onedir` файл `packaging/INADM.spec` додає JSON
+і `qtbase_uk.qm` до `_internal/inadm/desktop/locales/`. У звичайному
+Python-інсталяторі JSON додається через package data, а Qt-каталог
+береться з каталогу перекладів PySide6. Обидва режими знаходять ресурси
+незалежно від робочого каталогу.
 
 Для перевірки у Windows 11 запустіть `python -m inadm.desktop` у
 PowerShell або через конфігурацію модуля в PyCharm. Відкрийте аналіз з
 історії, встановіть фільтр, перемкніть мову в обидва боки та перевірте
 підписи й експорт. Після перезапуску має залишитися остання вибрана мова.
+
+## Збирання INADM.exe для Windows 11 x64
+
+Збірка виконується на **Windows 11 x64** з Python **3.12 x64**.
+Виконайте з кореня репозиторію в PowerShell:
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install 'torch>=2.6' --index-url https://download.pytorch.org/whl/cpu
+.\.venv\Scripts\python.exe -m pip install -e '.[dev,windows-build]'
+.\.venv\Scripts\python.exe -m pytest -q
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_windows.ps1
+```
+
+Для іншого інтерпретатора передайте `-Python C:\шлях\до\python.exe`.
+Скрипт перевіряє CPU-версію PyTorch, збирає GUI за
+`packaging/INADM.spec`, запускає smoke test і публікує обидва файли
+збірки лише після успішної перевірки. Попередню збірку, якщо вона є,
+зберігає в `dist/previous/`.
+
+- EXE розміщено за шляхом `dist/INADM/INADM.exe`.
+- Архів має шлях `dist/INADM-Windows-x64.zip` і містить повну папку
+  `INADM/` з `INADM.exe` та `_internal/`, включно з DLL, плагінами Qt,
+  `inadm/desktop/locales/uk.json` та `qtbase_uk.qm`.
+
+Розпакуйте всю папку й двічі натисніть `INADM.exe`. Переносьте папку
+`_internal/` разом із EXE. Python, PyCharm і віртуальне середовище на
+цільовому комп’ютері не потрібні. Навчені моделі постачаються окремо.
+Покладіть їх у `models/` поруч із EXE або вкажіть довірений каталог
+у **Налаштуваннях** і натисніть **Зберегти налаштування**. Для точного
+відтворення прогнозів використовуйте версії бібліотек, з якими створено
+артефакти Joblib і PyTorch.
+
+Історія SQLite, результати, тимчасові файли та журнал
+`logs/inadm.log` зберігаються в `%LOCALAPPDATA%\INADM`. Якщо історія
+залишилася у попередньому каталозі Qt і нової бази ще немає, застосунок
+створить її копію через SQLite й збереже посилання на наявні результати.
+Журнал містить тип помилки, коди ОС і місця в коді без значень трафіку.
+
+Smoke test можна повторити окремо:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\smoke_windows.ps1
+```
+
+Він запускає EXE з іншого робочого каталогу, перевіряє DLL та переклади,
+відкриття шести сторінок, перемикання мови, незмінність тестового CSV
+та завершення GUI з ізольованими налаштуваннями. Окремо на цільовому Windows 11 перевірте
+аналіз реального CSV з усіма трьома моделями, відкриття попередньої
+історії та незмінність CSV-експорту після зміни мови. Якщо завантажувач
+Windows повідомляє про відсутній MSVC runtime, перевірте повноту архіву
+й доступність офіційного Microsoft Visual C++ Redistributable x64
+на цільовій системі.

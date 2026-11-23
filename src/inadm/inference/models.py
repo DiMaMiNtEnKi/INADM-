@@ -70,6 +70,8 @@ def load_predictor(models_dir: Path, model_key: str) -> Predictor:
     if model_key not in MODEL_FILES:
         raise ValueError(f"Unknown model: {model_key}")
     root = models_dir.resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"Model directory unavailable: {root}")
     # A configured directory is trusted by the caller. Reject links outside it.
     paths = [(root / name).resolve() for name in MODEL_FILES[model_key]]
     if any(not path.is_relative_to(root) for path in paths):

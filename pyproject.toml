@@ -22,6 +22,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+windows-build = ["pyinstaller>=6.11,<7; sys_platform == 'win32'"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
