@@ -170,7 +170,7 @@ def test_window_runs_worker_sorts_exports_and_reopens_history(app, artifacts, tm
     window = MainWindow(tmp_path / "state", settings)
     window.show()
     try:
-        assert window.pages.count() == 5
+        assert window.pages.count() == 6
         assert "No analyses" in window.dashboard.text()
         window.models_dir.setText(str(models))
         window.reports_dir.setText(str(reports))
@@ -265,6 +265,35 @@ def test_window_runs_worker_sorts_exports_and_reopens_history(app, artifacts, tm
         for row in predictions:
             assert int(row["metadata__id"]) == int(row["row"]) - 1
             assert row["feature__proto"] == frame.iloc[int(row["row"]) - 1]["proto"]
+
+        def unexpected(*args, **kwargs):
+            pytest.fail("Opening or evaluating saved predictions must not load or run a model")
+
+        monkeypatch.setattr("inadm.desktop.worker.load_predictor", unexpected)
+        monkeypatch.setattr(Predictor, "predict", unexpected)
+        window.open_history(0, disagreement=True)
+        wait_until(app, lambda: window.worker is None)
+        assert window.navigation.currentRow() == 5
+        assert window.dis_summary.rowCount() == 13
+        assert window.dis_metrics.rowCount() == 0
+        window.dis_evaluate.setChecked(True)
+        window.dis_source.click()
+        wait_until(app, lambda: window.worker is None)
+        assert window.dis_metrics.rowCount() == 4
+        assert window.dis_matrix.rowCount() == 2
+        assert window.dis_categories.rowCount() == 8
+        window.dis_category.setCurrentIndex(window.dis_category.findData("Generic"))
+        window.dis_only.setChecked(False)
+        assert window.dis_results.rowCount() == 5
+        assert window.dis_page_label.text() == "Page 1 / 2"
+        analytics = tmp_path / "metrics.csv"
+        monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args: (str(analytics), ""))
+        window.dis_export_kind.setCurrentIndex(window.dis_export_kind.findData("metrics"))
+        window.dis_export.click()
+        wait_until(app, lambda: window.worker is None)
+        with analytics.open(encoding="utf-8", newline="") as file:
+            model_metrics = list(csv.DictReader(file))
+        assert {row["model"] for row in model_metrics} == {*MODEL_NAMES, "ensemble"}
     finally:
         if window.worker is not None:
             window.cancel_analysis()

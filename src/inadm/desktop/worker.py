@@ -39,7 +39,10 @@ class TaskWorker(QThread):
         except AnalysisCancelled:
             self.cancelled.emit()
         except Exception as error:
-            self.failed.emit(str(error))
+            if self.isInterruptionRequested():
+                self.cancelled.emit()
+            else:
+                self.failed.emit(str(error))
         else:
             self.completed.emit(result, metadata)
 
