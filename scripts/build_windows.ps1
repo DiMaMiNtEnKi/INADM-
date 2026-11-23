@@ -1,9 +1,13 @@
 [CmdletBinding()]
 param(
-    [string]$Python = (Join-Path $PSScriptRoot "..\.venv\Scripts\python.exe")
+    [string]$Python = ""
 )
 
 $ErrorActionPreference = "Stop"
+
+if (-not $Python) {
+    $Python = Join-Path $PSScriptRoot "..\.venv\Scripts\python.exe"
+}
 
 try {
     if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT -or

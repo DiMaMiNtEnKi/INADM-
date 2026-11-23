@@ -1,10 +1,14 @@
 [CmdletBinding()]
 param(
-    [string]$Exe = (Join-Path $PSScriptRoot "..\dist\INADM\INADM.exe"),
+    [string]$Exe = "",
     [ValidateRange(1, 600)][int]$TimeoutSeconds = 90
 )
 
 $ErrorActionPreference = "Stop"
+
+if (-not $Exe) {
+    $Exe = Join-Path $PSScriptRoot "..\dist\INADM\INADM.exe"
+}
 
 try {
     if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
