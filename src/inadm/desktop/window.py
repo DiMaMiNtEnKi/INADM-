@@ -3,7 +3,6 @@
 import json
 import math
 import sqlite3
-import sys
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -18,6 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 from inadm.desktop.charts import Chart
+from inadm.desktop.paths import DesktopPaths
 from inadm.desktop.localization import LANGUAGES, Diagnostic, Localizer, Phrase, language_code
 from inadm.desktop.worker import AnalysisWorker, TaskWorker
 from inadm.inference.ensemble import STRATEGIES
@@ -130,18 +130,15 @@ class MainWindow(QMainWindow):
         self.dis_summary_rows = []
         self.dis_category_rows = []
         self.history = HistoryStore(data_dir / "history.sqlite3")
-        self.session = TemporaryDirectory(prefix="inadm-")
+        temporary = data_dir / "tmp"
+        temporary.mkdir(parents=True, exist_ok=True)
+        self.session = TemporaryDirectory(prefix="inadm-", dir=temporary)
         self.worker: TaskWorker | None = None
         self.result_path: Path | None = None
         self.result_index: ResultIndex | None = None
         self.result_entry: HistoryEntry | None = None
         self.latest: HistoryEntry | None = None
-        self.resource_root = data_dir
-        location = Path(__file__).resolve()
-        if not getattr(sys, "frozen", False) and len(location.parents) > 3:
-            repo = location.parents[3]
-            if (repo / "pyproject.toml").is_file() and location == repo / "src/inadm/desktop/window.py":
-                self.resource_root = repo
+        self.paths = DesktopPaths.for_data(data_dir)
         self.dis_attempted = False
         self.dis_has_categories = False
         self.dis_has_metrics = False
@@ -469,7 +466,10 @@ class MainWindow(QMainWindow):
         self.retain.setEnabled(self.keep_history.isChecked())
         self.keep_history.toggled.connect(self.retain.setEnabled)
         form.addRow(self._label("Interface language"), self.interface_language)
-        form.addRow(self._label("Trusted model directory"), self.models_dir)
+        model_directory = QHBoxLayout()
+        model_directory.addWidget(self.models_dir, 1)
+        model_directory.addWidget(self._button("Browse", self._choose_models_dir))
+        form.addRow(self._label("Trusted model directory"), model_directory)
         form.addRow(self._label("Reports directory"), self.reports_dir)
         form.addRow(self._label("Traffic CSV directory"), self.traffic_dir)
         form.addRow(self._label("Default models"), model_row)
@@ -512,9 +512,17 @@ class MainWindow(QMainWindow):
         self.settings.sync()
         self._notice("Settings saved for future launches.", 4000)
 
+    def _choose_models_dir(self) -> None:
+        selected = QFileDialog.getExistingDirectory(
+            self, self.locale.text("Trusted model directory"),
+            str(self.paths.configured(self.models_dir.text().strip() or "models")),
+            options=QFileDialog.Option.DontUseNativeDialog,
+        )
+        if selected:
+            self.models_dir.setText(selected)
+
     def _configured_path(self, key: str, fallback: str) -> Path:
-        value = Path(self.settings.value(key, fallback, type=str)).expanduser()
-        return (self.resource_root / value).resolve()
+        return self.paths.configured(self.settings.value(key, fallback, type=str))
 
     @staticmethod
     def _model_labels(entry: HistoryEntry) -> str:

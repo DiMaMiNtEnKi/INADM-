@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import sys
@@ -94,27 +95,15 @@ def test_default_ukrainian_live_switch_and_settings(tmp_path, monkeypatch):
 
 
 def test_offscreen_desktop_unicode_outside_checkout(tmp_path):
-    script = """
-from pathlib import Path
-from tempfile import TemporaryDirectory
-from PySide6.QtCore import QSettings, QTimer
-from inadm.desktop import __main__ as entrypoint
-
-with TemporaryDirectory() as state:
-    original = entrypoint.MainWindow
-    def build(_, settings):
-        isolated = QSettings(str(Path(state) / "settings.ini"), QSettings.Format.IniFormat)
-        window = original(Path(state), isolated)
-        assert window.navigation.item(0).text() == 'Огляд'
-        assert window.interface_language.currentData() == 'uk'
-        QTimer.singleShot(50, window.close)
-        return window
-    entrypoint.MainWindow = build
-    raise SystemExit(entrypoint.main())
-"""
-    env = dict(os.environ, QT_QPA_PLATFORM="offscreen", XDG_CONFIG_HOME=str(tmp_path))
-    env["PYTHONUTF8"] = "1"
+    receipt = tmp_path / "smoke.json"
+    env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
     result = subprocess.run(
-        [sys.executable, "-c", script], cwd=tmp_path, env=env, capture_output=True, timeout=30,
+        [sys.executable, "-m", "inadm.desktop", "--smoke-test", str(receipt)],
+        cwd=tmp_path, env=env, capture_output=True, timeout=30,
     )
-    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+    assert result.returncode == 0, (receipt.read_text(encoding="utf-8") if receipt.exists()
+                                    else result.stderr.decode("utf-8", errors="replace"))
+    assert json.loads(receipt.read_text(encoding="utf-8")) == {
+        "status": "ok", "platform": "offscreen", "pages": 6, "languages": ["uk", "en"],
+        "csv_unchanged": True,
+    }

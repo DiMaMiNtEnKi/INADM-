@@ -1,19 +1,18 @@
 """Desktop message catalog and in-place translation of Qt widgets."""
 
 import json
-import logging
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cache
 from importlib.resources import files
-from pathlib import Path
 
-from PySide6.QtCore import QCoreApplication, QLibraryInfo, QTranslator
+from PySide6.QtCore import QCoreApplication, QTranslator
+
+from inadm.desktop.paths import frozen_locale_directory, qt_catalog_path
 
 LANGUAGES = {"uk": "Українська", "en": "English"}
 DEFAULT_LANGUAGE = "uk"
-logger = logging.getLogger(__name__)
 
 
 def language_code(value: str) -> str:
@@ -22,7 +21,8 @@ def language_code(value: str) -> str:
 
 @cache
 def catalog() -> dict[str, str]:
-    resource = files("inadm.desktop").joinpath("locales", "uk.json")
+    frozen = frozen_locale_directory()
+    resource = frozen / "uk.json" if frozen else files("inadm.desktop").joinpath("locales", "uk.json")
     return json.loads(resource.read_text(encoding="utf-8"))
 
 
@@ -73,13 +73,12 @@ class Localizer:
         app._inadm_qt_translator = None
         if self.language == "uk":
             translator = QTranslator()
-            directory = Path(QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath))
-            if translator.load("qtbase_uk", str(directory)):
+            if translator.load(str(qt_catalog_path())):
                 app.installTranslator(translator)
                 app._inadm_qt_translator = translator
 
     def error(self, detail: str) -> str:
-        """Render supported errors in the UI language and log unknown diagnostics."""
+        """Render desktop diagnostics in the selected language."""
         if self.language == "en" or detail in catalog():
             return self.text(detail) if detail in catalog() else detail
         if detail.startswith("Cannot align original CSV with saved predictions: "):
@@ -88,10 +87,11 @@ class Localizer:
         if match := re.fullmatch(r"Incompatible feature columns\. Missing: (.*)\. Extra: (.*)\.", detail):
             return self.text("Incompatible feature columns. Missing: {missing}. Extra: {extra}.",
                              missing=match[1], extra=match[2])
+        if detail.startswith("Model directory unavailable: "):
+            return self.text("Model directory unavailable: {path}", path=detail.split(": ", 1)[1])
         if detail.startswith("Model artifact missing: "):
             return self.text("Model artifact missing: {path}", path=detail.split(": ", 1)[1])
         if match := re.match(r"Cannot load (Isolation Forest|Random Forest|Autoencoder) artifacts:", detail):
-            logger.warning("Artifact load failed: %s", detail)
             return self.text("Cannot load {model} artifacts. Check the saved files.", model=match[1])
         if match := re.match(r'Invalid UTF-8 CSV near line (\d+):', detail):
             return self.text("Invalid UTF-8 CSV near line {number}.", number=match[1])
@@ -108,7 +108,11 @@ class Localizer:
             return self.text("The prediction CSV is invalid or damaged.")
         if detail == "database is locked":
             return self.text("The analysis history database is busy.")
+        if detail in ("unable to open database file", "file is not a database",
+                      "database disk image is malformed", "attempt to write a readonly database"):
+            return self.text("Cannot open or write the analysis history database. Check the file and its permissions.")
+        if detail == "database or disk is full":
+            return self.text("The output disk is full.")
         if detail.startswith(("[Errno 28]", "[WinError 112]")):
             return self.text("The output disk is full.")
-        logger.warning("Desktop operation failed: %s", detail)
         return self.text("An unexpected error occurred.")

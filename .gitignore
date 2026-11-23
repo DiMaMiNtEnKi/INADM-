@@ -20,3 +20,5 @@ dist/
 /reports/random_forest/
 /reports/model_comparison.csv
 /reports/autoencoder/
+
+*.zip
